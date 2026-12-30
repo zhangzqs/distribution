@@ -66,6 +66,18 @@ const (
 	// of one upload sent to S3 at the same time.
 	defaultMultipartUploadConcurrency = 1
 
+	// defaultReadRangeChunkSize defines the default size of each range request
+	// when concurrent range reads are enabled.
+	defaultReadRangeChunkSize = 16 * 1024 * 1024
+
+	// defaultReadRangeConcurrency defines the default maximum number of range
+	// requests in flight for one object read.
+	defaultReadRangeConcurrency = 1
+
+	// minReadRangeChunkSize defines the minimum configurable size of a range
+	// request when concurrent range reads are enabled.
+	minReadRangeChunkSize = 1 * 1024 * 1024
+
 	// defaultMultipartCopyThresholdSize defines the default object size
 	// above which multipart copy will be used. (PUT Object - Copy is used
 	// for objects at or below this size.)  Empirically, 32 MB is optimal.
@@ -115,6 +127,8 @@ type DriverParameters struct {
 	MultipartCopyMaxConcurrency int64
 	MultipartCopyThresholdSize  int64
 	MultipartUploadConcurrency  int
+	ReadRangeChunkSize          int64
+	ReadRangeConcurrency        int
 	RootDirectory               string
 	StorageClass                string
 	UserAgent                   string
@@ -171,6 +185,8 @@ type driver struct {
 	MultipartCopyMaxConcurrency int64
 	MultipartCopyThresholdSize  int64
 	MultipartUploadConcurrency  int
+	ReadRangeChunkSize          int64
+	ReadRangeConcurrency        int
 	RootDirectory               string
 	StorageClass                string
 	ObjectACL                   string
@@ -286,6 +302,16 @@ func FromParameters(ctx context.Context, parameters map[string]any) (*Driver, er
 		return nil, err
 	}
 
+	readRangeChunkSize, err := getParameterAsInteger[int64](parameters, "readrangechunksize", defaultReadRangeChunkSize, minReadRangeChunkSize, maxChunkSize)
+	if err != nil {
+		return nil, err
+	}
+
+	readRangeConcurrency, err := getParameterAsInteger(parameters, "readrangeconcurrency", defaultReadRangeConcurrency, 1, math.MaxInt32)
+	if err != nil {
+		return nil, err
+	}
+
 	rootDirectory := parameters["rootdirectory"]
 	if rootDirectory == nil {
 		rootDirectory = ""
@@ -372,6 +398,8 @@ func FromParameters(ctx context.Context, parameters map[string]any) (*Driver, er
 		MultipartCopyMaxConcurrency: multipartCopyMaxConcurrency,
 		MultipartCopyThresholdSize:  multipartCopyThresholdSize,
 		MultipartUploadConcurrency:  multipartUploadConcurrency,
+		ReadRangeChunkSize:          readRangeChunkSize,
+		ReadRangeConcurrency:        readRangeConcurrency,
 		RootDirectory:               fmt.Sprint(rootDirectory),
 		StorageClass:                storageClass,
 		UserAgent:                   fmt.Sprint(userAgent),
@@ -548,6 +576,11 @@ func New(ctx context.Context, params DriverParameters) (*Driver, error) {
 	// 	}
 	// }
 
+	readRangeChunkSize := params.ReadRangeChunkSize
+	if readRangeChunkSize <= 0 {
+		readRangeChunkSize = defaultReadRangeChunkSize
+	}
+
 	d := &driver{
 		S3:                          s3obj,
 		Bucket:                      params.Bucket,
@@ -558,6 +591,8 @@ func New(ctx context.Context, params DriverParameters) (*Driver, error) {
 		MultipartCopyMaxConcurrency: params.MultipartCopyMaxConcurrency,
 		MultipartCopyThresholdSize:  params.MultipartCopyThresholdSize,
 		MultipartUploadConcurrency:  max(params.MultipartUploadConcurrency, 1),
+		ReadRangeChunkSize:          readRangeChunkSize,
+		ReadRangeConcurrency:        max(params.ReadRangeConcurrency, 1),
 		RootDirectory:               params.RootDirectory,
 		StorageClass:                params.StorageClass,
 		ObjectACL:                   params.ObjectACL,
@@ -629,6 +664,13 @@ func (d *driver) PutContent(ctx context.Context, path string, contents []byte) e
 // Reader retrieves an io.ReadCloser for the content stored at "path" with a
 // given byte offset.
 func (d *driver) Reader(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
+	if d.ReadRangeConcurrency > 1 && d.ReadRangeChunkSize > 0 {
+		return d.newRangeReader(ctx, path, offset)
+	}
+	return d.openReader(ctx, path, offset)
+}
+
+func (d *driver) openReader(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
 	resp, err := d.S3.GetObjectWithContext(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(d.Bucket),
 		Key:    aws.String(d.s3Path(path)),
